@@ -1,0 +1,62 @@
+-- Aurenza ERP starter schema for Supabase. Review policies before production use.
+create extension if not exists pgcrypto;
+create table if not exists public.organizations (id uuid primary key default gen_random_uuid(), name text not null, gstin text, pan text, cin text, email text, phone text, website text, address jsonb not null default '{}'::jsonb, settings jsonb not null default '{}'::jsonb, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table if not exists public.organization_members (organization_id uuid references public.organizations(id) on delete cascade, user_id uuid references auth.users(id) on delete cascade, role text not null check(role in ('owner','admin','accountant','approver','viewer')), created_at timestamptz not null default now(), primary key(organization_id,user_id));
+create table if not exists public.parties (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, party_type text not null check(party_type in ('customer','vendor','both')), name text not null, email text, phone text, gstin text, pan text, billing_address jsonb not null default '{}'::jsonb, shipping_address jsonb not null default '{}'::jsonb, state_code text, country text default 'India', currency text default 'INR', bank_details jsonb not null default '{}'::jsonb, notes text, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table if not exists public.items (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, sku text, name text not null, item_type text not null default 'service' check(item_type in ('product','service')), category text, unit text, hsn_sac text, tax_rate numeric(7,3) not null default 0, sale_price numeric(14,2) not null default 0, purchase_price numeric(14,2) not null default 0, stock_qty numeric(14,3) not null default 0, is_active boolean not null default true, created_at timestamptz not null default now(), updated_at timestamptz not null default now(), unique(organization_id,sku));
+create table if not exists public.documents (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, document_type text not null check(document_type in ('quotation','proforma','tax_invoice','purchase_order','vendor_bill','credit_note','debit_note','receipt','payment_voucher')), document_number text not null, party_id uuid references public.parties(id), issue_date date not null, due_date date, place_of_supply text, supply_type text check(supply_type in ('intra_state','inter_state','export','other')), currency text not null default 'INR', exchange_rate numeric(18,6) not null default 1, status text not null default 'draft', subtotal numeric(14,2) not null default 0, discount_total numeric(14,2) not null default 0, cgst_total numeric(14,2) not null default 0, sgst_total numeric(14,2) not null default 0, igst_total numeric(14,2) not null default 0, cess_total numeric(14,2) not null default 0, round_off numeric(14,2) not null default 0, grand_total numeric(14,2) not null default 0, amount_paid numeric(14,2) not null default 0, notes text, terms text, metadata jsonb not null default '{}'::jsonb, created_by uuid references auth.users(id), created_at timestamptz not null default now(), updated_at timestamptz not null default now(), unique(organization_id,document_type,document_number));
+create table if not exists public.document_lines (id uuid primary key default gen_random_uuid(), document_id uuid not null references public.documents(id) on delete cascade, item_id uuid references public.items(id), description text not null, hsn_sac text, unit text, quantity numeric(14,3) not null default 1, rate numeric(14,2) not null default 0, discount numeric(14,2) not null default 0, tax_rate numeric(7,3) not null default 0, taxable_value numeric(14,2) not null default 0, cgst numeric(14,2) not null default 0, sgst numeric(14,2) not null default 0, igst numeric(14,2) not null default 0, line_total numeric(14,2) not null default 0, sort_order integer not null default 0);
+create table if not exists public.payments (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, document_id uuid references public.documents(id), party_id uuid references public.parties(id), payment_type text not null check(payment_type in ('received','made')), payment_date date not null, amount numeric(14,2) not null check(amount>0), currency text not null default 'INR', method text, reference text, notes text, created_by uuid references auth.users(id), created_at timestamptz not null default now());
+create table if not exists public.expenses (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, expense_date date not null, category text not null, description text not null, party_id uuid references public.parties(id), amount numeric(14,2) not null, tax_amount numeric(14,2) not null default 0, currency text not null default 'INR', payment_method text, reference text, created_by uuid references auth.users(id), created_at timestamptz not null default now());
+create table if not exists public.stock_movements (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, item_id uuid not null references public.items(id), movement_date date not null, movement_type text not null check(movement_type in ('opening','purchase','sale','adjustment','return')), quantity numeric(14,3) not null, reference text, notes text, created_at timestamptz not null default now());
+create table if not exists public.audit_logs (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, actor_id uuid references auth.users(id), action text not null, entity_type text not null, entity_id uuid, before_data jsonb, after_data jsonb, created_at timestamptz not null default now());
+create table if not exists public.document_sequences (id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade, document_type text not null, financial_year text not null, prefix text not null, last_number bigint not null default 0, unique(organization_id,document_type,financial_year));
+create index if not exists documents_org_date_idx on public.documents(organization_id,issue_date desc);
+create index if not exists parties_org_name_idx on public.parties(organization_id,name);
+create index if not exists items_org_name_idx on public.items(organization_id,name);
+create index if not exists payments_org_date_idx on public.payments(organization_id,payment_date desc);
+-- RLS is enabled on organization-scoped tables. Membership bootstrap should be performed by a trusted admin process.
+do $$ declare t text; begin foreach t in array array['organizations','organization_members','parties','items','documents','document_lines','payments','expenses','stock_movements','audit_logs','document_sequences'] loop execute format('alter table public.%I enable row level security',t); end loop; end $$;
+create or replace function public.is_org_member(org uuid) returns boolean language sql stable security definer set search_path=public as $$ select exists(select 1 from public.organization_members m where m.organization_id=org and m.user_id=auth.uid()); $$;
+create policy "member reads organization" on public.organizations for select using(public.is_org_member(id));
+create policy "member reads memberships" on public.organization_members for select using(user_id=auth.uid() or public.is_org_member(organization_id));
+create policy "org member access parties" on public.parties for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access items" on public.items for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access documents" on public.documents for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access document lines" on public.document_lines for all using(exists(select 1 from public.documents d where d.id=document_id and public.is_org_member(d.organization_id))) with check(exists(select 1 from public.documents d where d.id=document_id and public.is_org_member(d.organization_id)));
+create policy "org member access payments" on public.payments for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access expenses" on public.expenses for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access stock" on public.stock_movements for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access audit" on public.audit_logs for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access sequences" on public.document_sequences for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+
+create table if not exists public.employees (
+  id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade,
+  employee_code text, full_name text not null, email text, phone text, department text, designation text,
+  joining_date date, employment_status text not null default 'active', metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now()
+);
+create table if not exists public.ledger_accounts (
+  id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade,
+  account_code text, name text not null, account_type text not null check(account_type in ('asset','liability','equity','income','expense')),
+  opening_balance numeric(14,2) not null default 0, is_active boolean not null default true,
+  created_at timestamptz not null default now(), unique(organization_id,account_code)
+);
+create table if not exists public.journal_entries (
+  id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id) on delete cascade,
+  entry_number text not null, entry_date date not null, narration text, status text not null default 'draft',
+  created_by uuid references auth.users(id), created_at timestamptz not null default now(), unique(organization_id,entry_number)
+);
+create table if not exists public.journal_lines (
+  id uuid primary key default gen_random_uuid(), journal_entry_id uuid not null references public.journal_entries(id) on delete cascade,
+  account_id uuid not null references public.ledger_accounts(id), debit numeric(14,2) not null default 0,
+  credit numeric(14,2) not null default 0, description text
+);
+alter table public.employees enable row level security;
+alter table public.ledger_accounts enable row level security;
+alter table public.journal_entries enable row level security;
+alter table public.journal_lines enable row level security;
+create policy "org member access employees" on public.employees for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access ledger accounts" on public.ledger_accounts for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access journals" on public.journal_entries for all using(public.is_org_member(organization_id)) with check(public.is_org_member(organization_id));
+create policy "org member access journal lines" on public.journal_lines for all using(exists(select 1 from public.journal_entries j where j.id=journal_entry_id and public.is_org_member(j.organization_id))) with check(exists(select 1 from public.journal_entries j where j.id=journal_entry_id and public.is_org_member(j.organization_id)));
